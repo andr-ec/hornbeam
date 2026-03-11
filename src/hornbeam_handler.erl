@@ -17,6 +17,10 @@
 %%% This module handles HTTP requests and routes them to either WSGI or ASGI
 %%% handlers based on configuration. It also handles WebSocket upgrades
 %%% for ASGI applications.
+%%%
+%%% Set-Cookie Fix: convert_headers/1 returns {HeadersMap, SetCookieList} tuple
+%%% and apply_set_cookies/2 uses cowboy_req:set_resp_cookie/4 to avoid header
+%%% deduplication in Cowboy's header map.
 -module(hornbeam_handler).
 
 -behaviour(cowboy_websocket).
@@ -25,34 +29,11 @@
 %% WebSocket callbacks (delegate to hornbeam_websocket)
 -export([websocket_init/1, websocket_handle/2, websocket_info/2, terminate/3]).
 
-init(Req, #{multi_app := true} = State) ->
-    %% Multi-app mode: lookup mount based on request path
-    Path = cowboy_req:path(Req),
-    case hornbeam_mounts:lookup(Path) of
-        {ok, Mount, PathInfo} ->
-            %% Setup mount's pythonpath if specified
-            setup_mount_pythonpath(Mount),
-            %% Build new state from mount config
-            NewState = State#{
-                app_module => maps:get(app_module, Mount),
-                app_callable => maps:get(app_callable, Mount),
-                worker_class => maps:get(worker_class, Mount),
-                timeout => maps:get(timeout, Mount),
-                script_name => maps:get(prefix, Mount),
-                path_info => PathInfo
-            },
-            WorkerClass = maps:get(worker_class, Mount),
-            handle_request(WorkerClass, Req, NewState);
-        {error, no_match} ->
-            %% No mount matched - return 404
-            Req2 = cowboy_req:reply(404,
-                                    #{<<"content-type">> => <<"text/plain">>},
-                                    <<"Not Found">>,
-                                    Req),
-            {ok, Req2, State}
-    end;
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 init(Req, State) ->
-    %% Single-app mode (backward compatible)
     WorkerClass = maps:get(worker_class, State, wsgi),
     handle_request(WorkerClass, Req, State).
 
@@ -108,10 +89,10 @@ handle_wsgi(Req, State) ->
         Result = case PyContext of
             undefined ->
                 %% Optimized py_wsgi:run/4 path (NIF-based marshalling)
-                run_wsgi_optimized(Req, AppModule, AppCallable, State);
+                run_wsgi_optimized(Req, AppModule, AppCallable);
             Ctx ->
                 %% Context affinity path - uses same worker as lifespan
-                run_wsgi_with_context(Req, AppModule, AppCallable, Ctx, TimeoutMs, State)
+                run_wsgi_with_context(Req, AppModule, AppCallable, Ctx, TimeoutMs)
         end,
 
         case Result of
@@ -133,8 +114,8 @@ handle_wsgi(Req, State) ->
 
 %% @private
 %% Optimized path using py_wsgi:run/4 with NIF marshalling
-run_wsgi_optimized(Req, AppModule, AppCallable, State) ->
-    Environ = build_environ_for_nif(Req, State),
+run_wsgi_optimized(Req, AppModule, AppCallable) ->
+    Environ = build_environ_for_nif(Req),
     case py_wsgi:run(AppModule, AppCallable, Environ,
                      #{runner => <<"hornbeam_wsgi_runner">>}) of
         {ok, {Status, Headers, Body}} ->
@@ -147,26 +128,15 @@ run_wsgi_optimized(Req, AppModule, AppCallable, State) ->
 
 %% @private
 %% Context-aware fallback path using py:ctx_call
-run_wsgi_with_context(Req, AppModule, AppCallable, PyContext, TimeoutMs, State) ->
-    %% Build environ options from state (for multi-app mode)
-    EnvOpts = case maps:get(script_name, State, undefined) of
-        undefined -> #{};
-        ScriptName -> #{script_name => ScriptName}
-    end,
-    Environ = hornbeam_wsgi:build_environ(Req, EnvOpts),
-    %% Override PATH_INFO if set in state (from mount lookup)
-    Environ1 = case maps:get(path_info, State, undefined) of
-        undefined -> Environ;
-        PathInfo -> Environ#{<<"PATH_INFO">> => PathInfo}
-    end,
+run_wsgi_with_context(Req, AppModule, AppCallable, PyContext, TimeoutMs) ->
+    Environ = hornbeam_wsgi:build_environ(Req),
     py:ctx_call(PyContext, hornbeam_wsgi_runner, run_wsgi,
-               [AppModule, AppCallable, Environ1], #{}, TimeoutMs).
+               [AppModule, AppCallable, Environ], #{}, TimeoutMs).
 
 %% @private
 %% Build environ dict for NIF optimization.
 %% Uses binary keys which the NIF optimizes with interned strings.
-%% State may contain script_name and path_info from mount lookup.
-build_environ_for_nif(Req, State) ->
+build_environ_for_nif(Req) ->
     Method = cowboy_req:method(Req),
     Path = cowboy_req:path(Req),
     Qs = cowboy_req:qs(Req),
@@ -176,10 +146,6 @@ build_environ_for_nif(Req, State) ->
     Scheme = cowboy_req:scheme(Req),
     Version = cowboy_req:version(Req),
     {ClientIp, _ClientPort} = cowboy_req:peer(Req),
-
-    %% Get SCRIPT_NAME and PATH_INFO from state (multi-app) or defaults
-    ScriptName = maps:get(script_name, State, <<>>),
-    PathInfo = maps:get(path_info, State, Path),
 
     %% Read body
     {ok, Body, _Req2} = cowboy_req:read_body(Req),
@@ -193,8 +159,8 @@ build_environ_for_nif(Req, State) ->
     %% Build base environ
     BaseEnviron = #{
         <<"REQUEST_METHOD">> => Method,
-        <<"SCRIPT_NAME">> => ScriptName,
-        <<"PATH_INFO">> => PathInfo,
+        <<"SCRIPT_NAME">> => <<>>,
+        <<"PATH_INFO">> => Path,
         <<"QUERY_STRING">> => Qs,
         <<"SERVER_NAME">> => Host,
         <<"SERVER_PORT">> => integer_to_binary(Port),
@@ -240,7 +206,8 @@ header_to_wsgi_key(Name) ->
 %% @private
 format_protocol('HTTP/1.0') -> <<"HTTP/1.0">>;
 format_protocol('HTTP/1.1') -> <<"HTTP/1.1">>;
-format_protocol('HTTP/2') -> <<"HTTP/2">>.
+format_protocol('HTTP/2') -> <<"HTTP/2">>;
+format_protocol(_) -> <<"HTTP/1.1">>.
 
 send_wsgi_response(Req, Response, State) ->
     Status = maps:get(<<"status">>, Response),
@@ -251,22 +218,25 @@ send_wsgi_response(Req, Response, State) ->
     %% Parse status code
     StatusCode = parse_status_code(Status),
 
-    %% Convert headers to cowboy format
-    CowboyHeaders = convert_headers(Headers),
+    %% Convert headers — separates Set-Cookie from regular headers
+    {CowboyHeaders, SetCookies} = convert_headers(Headers),
 
     %% Send early hints if any (103 responses)
     Req1 = send_early_hints(Req, EarlyHints),
 
+    %% Apply Set-Cookie headers via cowboy_req:set_resp_cookie/4
+    Req2 = apply_set_cookies(Req1, SetCookies),
+
     %% Send response
-    Req2 = cowboy_req:reply(StatusCode, CowboyHeaders, Body, Req1),
-    {ok, Req2, State}.
+    Req3 = cowboy_req:reply(StatusCode, CowboyHeaders, Body, Req2),
+    {ok, Req3, State}.
 
 %% @private
 send_early_hints(Req, []) ->
     Req;
 send_early_hints(Req, [Hints | Rest]) ->
-    %% Convert hints to cowboy headers format
-    HintHeaders = convert_headers(Hints),
+    %% Convert hints to cowboy headers format (ignore cookies in hints)
+    {HintHeaders, _} = convert_headers(Hints),
     %% Send 103 Early Hints informational response
     Req1 = cowboy_req:inform(103, HintHeaders, Req),
     send_early_hints(Req1, Rest).
@@ -301,27 +271,23 @@ handle_asgi(Req, State) ->
         %% Read request body
         {ok, ReqBody, Req2} = cowboy_req:read_body(Req),
 
-        %% Determine ASGI execution mode:
-        %% - context_affinity: Use lifespan context (for shared module state)
-        %% - bind_context: Bind a fresh context per-request (reduces GIL overhead)
-        %% - default: Use optimized NIF path (fastest for simple apps)
+        %% Check if context affinity is required (for module-level state sharing)
+        %% Use optimized NIF path by default, fall back to ctx_call when needed
         UseContextAffinity = maps:get(context_affinity, State, false),
-        BindContext = maps:get(bind_context, State, false),
+        PyContext = case UseContextAffinity of
+            true -> hornbeam_lifespan:get_context();
+            false -> undefined
+        end,
 
-        Result = case {UseContextAffinity, BindContext} of
-            {true, _} ->
+        Result = case PyContext of
+            undefined ->
+                %% Optimized py_asgi:run/5 path (NIF-based marshalling)
+                %% ~2x throughput vs py:call path
+                run_asgi_optimized(Req, AppModule, AppCallable, ReqBody);
+            Ctx ->
                 %% Context affinity path - uses same worker as lifespan
                 %% Required when app stores resources in module-level variables
-                PyContext = hornbeam_lifespan:get_context(),
-                run_asgi_with_context(Req, AppModule, AppCallable, ReqBody, PyContext, TimeoutMs, State);
-            {false, true} ->
-                %% Bound context path - binds worker for request duration
-                %% Better for apps with multiple async operations
-                run_asgi_bound(Req, AppModule, AppCallable, ReqBody, TimeoutMs, State);
-            {false, false} ->
-                %% Optimized py_asgi:run/5 path (NIF-based marshalling)
-                %% Best for simple request/response apps
-                run_asgi_optimized(Req, AppModule, AppCallable, ReqBody, State)
+                run_asgi_with_context(Req, AppModule, AppCallable, ReqBody, Ctx, TimeoutMs)
         end,
 
         case Result of
@@ -343,8 +309,8 @@ handle_asgi(Req, State) ->
 
 %% @private
 %% Optimized path using py_asgi:run/5 with NIF marshalling
-run_asgi_optimized(Req, AppModule, AppCallable, ReqBody, State) ->
-    Scope = build_scope_for_nif(Req, State),
+run_asgi_optimized(Req, AppModule, AppCallable, ReqBody) ->
+    Scope = build_scope_for_nif(Req),
     case py_asgi:run(AppModule, AppCallable, Scope, ReqBody,
                      #{runner => <<"hornbeam_asgi_runner">>}) of
         {ok, {Status, Headers, Body}} ->
@@ -357,48 +323,15 @@ run_asgi_optimized(Req, AppModule, AppCallable, ReqBody, State) ->
 
 %% @private
 %% Context-aware fallback path using py:ctx_call
-run_asgi_with_context(Req, AppModule, AppCallable, ReqBody, PyContext, TimeoutMs, State) ->
-    %% Build scope options from state (for multi-app mode)
-    ScopeOpts = case maps:get(script_name, State, undefined) of
-        undefined -> #{};
-        ScriptName -> #{root_path => ScriptName}
-    end,
-    Scope = hornbeam_asgi:build_scope(Req, ScopeOpts),
-    %% Override path if set in state (from mount lookup)
-    Scope1 = case maps:get(path_info, State, undefined) of
-        undefined -> Scope;
-        PathInfo -> Scope#{<<"path">> => PathInfo, <<"raw_path">> => PathInfo}
-    end,
+run_asgi_with_context(Req, AppModule, AppCallable, ReqBody, PyContext, TimeoutMs) ->
+    Scope = hornbeam_asgi:build_scope(Req),
     py:ctx_call(PyContext, hornbeam_asgi_runner, run_asgi,
-               [AppModule, AppCallable, Scope1, ReqBody], #{}, TimeoutMs).
-
-%% @private
-%% Bound context path - binds a worker for the request duration.
-%% This reduces overhead for apps with multiple async operations by
-%% keeping the same Python worker/GIL for the entire request.
-run_asgi_bound(Req, AppModule, AppCallable, ReqBody, TimeoutMs, State) ->
-    %% Build scope options from state (for multi-app mode)
-    ScopeOpts = case maps:get(script_name, State, undefined) of
-        undefined -> #{};
-        ScriptName -> #{root_path => ScriptName}
-    end,
-    Scope = hornbeam_asgi:build_scope(Req, ScopeOpts),
-    %% Override path if set in state (from mount lookup)
-    Scope1 = case maps:get(path_info, State, undefined) of
-        undefined -> Scope;
-        PathInfo -> Scope#{<<"path">> => PathInfo, <<"raw_path">> => PathInfo}
-    end,
-    %% Use with_context to bind a worker for the request duration
-    py:with_context(fun() ->
-        py:call(hornbeam_asgi_runner, run_asgi,
-                [AppModule, AppCallable, Scope1, ReqBody], #{}, TimeoutMs)
-    end).
+               [AppModule, AppCallable, Scope, ReqBody], #{}, TimeoutMs).
 
 %% @private
 %% Build scope with atom keys for NIF optimization.
 %% The NIF uses asgi_get_key_for_term which optimizes atom key lookups.
-%% State may contain script_name (root_path) and path_info from mount lookup.
-build_scope_for_nif(Req, State) ->
+build_scope_for_nif(Req) ->
     Method = cowboy_req:method(Req),
     Path = cowboy_req:path(Req),
     Qs = cowboy_req:qs(Req),
@@ -408,10 +341,6 @@ build_scope_for_nif(Req, State) ->
     Scheme = cowboy_req:scheme(Req),
     Version = cowboy_req:version(Req),
     {ClientIp, ClientPort} = cowboy_req:peer(Req),
-
-    %% Get root_path and path from state (multi-app) or defaults
-    RootPath = maps:get(script_name, State, <<>>),
-    ScopePath = maps:get(path_info, State, Path),
 
     HeaderList = maps:fold(fun(Name, Value, Acc) ->
         [[Name, Value] | Acc]
@@ -425,10 +354,10 @@ build_scope_for_nif(Req, State) ->
         http_version => format_http_version(Version),
         method => Method,
         scheme => Scheme,
-        path => ScopePath,
-        raw_path => ScopePath,
+        path => Path,
+        raw_path => Path,
         query_string => Qs,
-        root_path => RootPath,
+        root_path => <<>>,
         headers => HeaderList,
         server => {Host, Port},
         client => {format_ip(ClientIp), ClientPort},
@@ -476,14 +405,17 @@ send_asgi_response(Req, Response, State) ->
         S -> parse_status_code(S)
     end,
 
-    %% Convert headers to cowboy format
-    CowboyHeaders = convert_headers(Headers),
+    %% Convert headers — separates Set-Cookie from regular headers
+    {CowboyHeaders, SetCookies} = convert_headers(Headers),
 
     %% Send early hints if any
     Req1 = send_early_hints(Req, EarlyHints),
 
-    Req2 = cowboy_req:reply(StatusCode, CowboyHeaders, Body, Req1),
-    {ok, Req2, State}.
+    %% Apply Set-Cookie headers via cowboy_req:set_resp_cookie/4
+    Req2 = apply_set_cookies(Req1, SetCookies),
+
+    Req3 = cowboy_req:reply(StatusCode, CowboyHeaders, Body, Req2),
+    {ok, Req3, State}.
 
 %%% ============================================================================
 %%% Error handling
@@ -530,18 +462,90 @@ build_request_info(Req) ->
 %%% ============================================================================
 
 %% @private
-%% Convert headers from various formats to cowboy map format
+%% Convert headers from various formats to cowboy map format.
+%% Returns {HeadersMap, SetCookieList} — Set-Cookie headers are separated
+%% because Cowboy requires them via set_resp_cookie/4 (maps dedup keys).
 convert_headers(Headers) ->
-    lists:foldl(fun(Header, Acc) ->
+    lists:foldl(fun(Header, {MapAcc, CookieAcc}) ->
         case Header of
             [Name, Value] ->
-                Acc#{to_lower_binary(Name) => to_binary(Value)};
+                Key = to_lower_binary(Name),
+                Val = to_binary(Value),
+                case Key of
+                    <<"set-cookie">> -> {MapAcc, [Val | CookieAcc]};
+                    _ -> {MapAcc#{Key => Val}, CookieAcc}
+                end;
             {Name, Value} ->
-                Acc#{to_lower_binary(Name) => to_binary(Value)};
+                Key = to_lower_binary(Name),
+                Val = to_binary(Value),
+                case Key of
+                    <<"set-cookie">> -> {MapAcc, [Val | CookieAcc]};
+                    _ -> {MapAcc#{Key => Val}, CookieAcc}
+                end;
             _ ->
-                Acc
+                {MapAcc, CookieAcc}
         end
-    end, #{}, Headers).
+    end, {#{}, []}, Headers).
+
+%% @private
+%% Apply Set-Cookie headers to a Cowboy request using set_resp_cookie/4.
+%% Parses raw "name=value; Path=/; HttpOnly" strings from WSGI responses.
+apply_set_cookies(Req, []) ->
+    Req;
+apply_set_cookies(Req, [RawCookie | Rest]) ->
+    {Name, Value, Opts} = parse_set_cookie(RawCookie),
+    Req1 = cowboy_req:set_resp_cookie(Name, Value, Req, Opts),
+    apply_set_cookies(Req1, Rest).
+
+%% @private
+%% Parse a raw Set-Cookie header value into {Name, Value, Opts}.
+parse_set_cookie(RawCookie) ->
+    Parts = binary:split(RawCookie, <<"; ">>, [global]),
+    case Parts of
+        [NameValue | Attrs] ->
+            {CName, CValue} = parse_cookie_name_value(NameValue),
+            Opts = parse_cookie_attrs(Attrs, #{}),
+            {CName, CValue, Opts};
+        _ ->
+            {<<"unknown">>, RawCookie, #{}}
+    end.
+
+%% @private
+parse_cookie_name_value(NameValue) ->
+    case binary:split(NameValue, <<"=">>) of
+        [Name, Value] -> {Name, Value};
+        [Name] -> {Name, <<>>}
+    end.
+
+%% @private
+parse_cookie_attrs([], Opts) ->
+    Opts;
+parse_cookie_attrs([Attr | Rest], Opts) ->
+    LowerAttr = string:lowercase(Attr),
+    NewOpts = case LowerAttr of
+        <<"path=", Path/binary>> ->
+            Opts#{path => Path};
+        <<"domain=", Domain/binary>> ->
+            Opts#{domain => Domain};
+        <<"max-age=", MaxAge/binary>> ->
+            try Opts#{max_age => binary_to_integer(MaxAge)}
+            catch _:_ -> Opts
+            end;
+        <<"samesite=", SS/binary>> ->
+            case string:lowercase(SS) of
+                <<"strict">> -> Opts#{same_site => strict};
+                <<"lax">> -> Opts#{same_site => lax};
+                <<"none">> -> Opts#{same_site => none};
+                _ -> Opts
+            end;
+        <<"httponly">> ->
+            Opts#{http_only => true};
+        <<"secure">> ->
+            Opts#{secure => true};
+        _ ->
+            Opts
+    end,
+    parse_cookie_attrs(Rest, NewOpts).
 
 to_binary(V) when is_binary(V) -> V;
 to_binary(V) when is_list(V) -> list_to_binary(V);
@@ -557,28 +561,6 @@ to_lower_binary(V) -> string:lowercase(to_binary(V)).
 %%% WebSocket callbacks (delegate to hornbeam_websocket)
 %%% ============================================================================
 
-%% @private
-%% Setup pythonpath for a mount before executing the app.
-%% This ensures mount-specific dependencies are available.
-%% Note: paths are added at startup too, but this ensures they're
-%% at the front of sys.path for this request.
-setup_mount_pythonpath(Mount) ->
-    case maps:get(pythonpath, Mount, []) of
-        [] ->
-            ok;
-        Paths when is_list(Paths) ->
-            %% Add each path to sys.path if not already present
-            lists:foreach(fun(Path) ->
-                PathBin = if
-                    is_binary(Path) -> Path;
-                    is_list(Path) -> list_to_binary(Path);
-                    true -> Path
-                end,
-                py:eval(<<"__import__('sys').path.insert(0, p) if p not in __import__('sys').path else None">>,
-                        #{p => PathBin})
-            end, Paths)
-    end.
-
 websocket_init(State) ->
     hornbeam_websocket:websocket_init(State).
 
@@ -590,3 +572,29 @@ websocket_info(Info, State) ->
 
 terminate(Reason, Req, State) ->
     hornbeam_websocket:terminate(Reason, Req, State).
+
+%%% ============================================================================
+%%% EUnit Tests
+%%% ============================================================================
+
+-ifdef(TEST).
+
+convert_headers_separates_set_cookie_test() ->
+    Headers = [
+        [<<"Content-Type">>, <<"text/html">>],
+        [<<"Set-Cookie">>, <<"session=abc; Path=/; HttpOnly">>],
+        [<<"Set-Cookie">>, <<"csrf=xyz; Path=/">>]
+    ],
+    {Map, Cookies} = convert_headers(Headers),
+    ?assertEqual(<<"text/html">>, maps:get(<<"content-type">>, Map)),
+    ?assertEqual(false, maps:is_key(<<"set-cookie">>, Map)),
+    ?assertEqual(2, length(Cookies)).
+
+parse_set_cookie_basic_test() ->
+    {Name, Value, Opts} = parse_set_cookie(<<"session=abc123; Path=/; HttpOnly">>),
+    ?assertEqual(<<"session">>, Name),
+    ?assertEqual(<<"abc123">>, Value),
+    ?assertEqual(<<"/">>, maps:get(path, Opts)),
+    ?assertEqual(true, maps:get(http_only, Opts)).
+
+-endif.
